@@ -40,6 +40,8 @@ struct QueryResultInput {
     columns: Vec<ColumnMeta>,
     #[serde(default)]
     rows: Vec<Vec<Value>>,
+    #[serde(default)]
+    total_rows: Option<usize>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -173,25 +175,92 @@ fn parse_num_str(raw: &str) -> Option<f64> {
     if s.is_empty() || s.len() > 36 {
         return None;
     }
-    // Reject ISO dates like "2026-01-01" or codes with leading zero like "0012"
-    if s.contains('-') && !s.starts_with('-') {
+    let unsigned = s.strip_prefix('-').or_else(|| s.strip_prefix('+')).unwrap_or(s);
+    if unsigned.is_empty() {
         return None;
     }
-    let cleaned = s.replace(',', "");
+    let (mantissa, exp_opt) = match unsigned.find(['e', 'E']) {
+        Some(idx) => (&unsigned[..idx], Some(&unsigned[idx + 1..])),
+        None => (unsigned, None),
+    };
+    if mantissa.is_empty() {
+        return None;
+    }
+    if let Some(exp) = exp_opt {
+        let exp_digits = exp.strip_prefix('-').or_else(|| exp.strip_prefix('+')).unwrap_or(exp);
+        if exp_digits.is_empty() || !exp_digits.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+    }
+    let (int_part, frac_opt) = match mantissa.split_once('.') {
+        Some((a, b)) => (a, Some(b)),
+        None => (mantissa, None),
+    };
+    if int_part.is_empty() && frac_opt.is_none_or(str::is_empty) {
+        return None;
+    }
+    if let Some(frac) = frac_opt {
+        if frac.is_empty() || !frac.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+    }
+    if int_part.contains(',') {
+        if exp_opt.is_some() {
+            return None;
+        }
+        let mut groups = int_part.split(',');
+        let first = groups.next()?;
+        if first.is_empty() || first.len() > 3 || first.starts_with('0') || !first.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        for g in groups {
+            if g.len() != 3 || !g.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+        }
+    } else if !int_part.is_empty() {
+        if !int_part.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        // Reject leading-zero integer codes like "0012" or "02138".
+        if int_part.len() > 1 && int_part.starts_with('0') {
+            return None;
+        }
+    }
+    let cleaned = if int_part.contains(',') { s.replace(',', "") } else { s.to_string() };
     cleaned.parse::<f64>().ok().filter(|n| n.is_finite())
 }
 
 fn looks_numeric_type(dt: &str) -> bool {
     let up = dt.trim().to_uppercase();
     let base = up.split('(').next().unwrap_or(&up).trim();
-    base.contains("INT")
-        || base.starts_with("NUM")
-        || base.starts_with("DEC")
-        || base.contains("FLOAT")
-        || base.contains("DOUBLE")
-        || base == "REAL"
-        || base == "MONEY"
-        || base == "SMALLMONEY"
+    let first = base.split_whitespace().next().unwrap_or("");
+    matches!(
+        first,
+        "INT"
+            | "INTEGER"
+            | "TINYINT"
+            | "SMALLINT"
+            | "MEDIUMINT"
+            | "BIGINT"
+            | "INT2"
+            | "INT4"
+            | "INT8"
+            | "INT16"
+            | "INT32"
+            | "INT64"
+            | "SERIAL"
+            | "SMALLSERIAL"
+            | "BIGSERIAL"
+            | "REAL"
+            | "MONEY"
+            | "SMALLMONEY"
+    ) || first.starts_with("NUM")
+        || first.starts_with("DEC")
+        || first.starts_with("FLOAT")
+        || first.starts_with("DOUBLE")
+        || base.starts_with("BINARY_FLOAT")
+        || base.starts_with("BINARY_DOUBLE")
 }
 
 fn looks_date_label(s: &str) -> bool {
@@ -449,6 +518,12 @@ fn render_svg(chart: &ChartPayload) -> String {
                     ));
                     ly += 25.0;
                 }
+            } else {
+                let cx = w / 2.0;
+                let cy = top + (h - top - 24.0) / 2.0;
+                svg.push_str(&format!(
+                    r##"<text x="{cx:.1}" y="{cy:.1}" text-anchor="middle" dominant-baseline="middle" font-size="14" fill="#64748b">当前数据不含正数值，无法绘制饼图</text>"##
+                ));
             }
         }
         "hbar" => {
@@ -470,6 +545,12 @@ fn render_svg(chart: &ChartPayload) -> String {
                 ));
             }
             let zero_x = pad_l + ((0.0 - min_val) / span) * plot_w;
+            if min_val < 0.0 && max_val > 0.0 {
+                svg.push_str(&format!(
+                    r##"<line x1="{zero_x:.1}" y1="{top:.1}" x2="{zero_x:.1}" y2="{:.1}" stroke="#94a3b8" stroke-width="1.5"/>"##,
+                    top + plot_h
+                ));
+            }
             let row_h = plot_h / (cats.len().max(1) as f64);
             let group_h = (row_h * 0.72).clamp(6.0, 32.0);
             let bar_h = (group_h / (series.len().max(1) as f64)).max(3.0);
@@ -497,12 +578,21 @@ fn render_svg(chart: &ChartPayload) -> String {
                             format_compact(v)
                         ));
                         if series.len() == 1 && row_h >= 16.0 {
-                            svg.push_str(&format!(
-                                r##"<text x="{:.1}" y="{:.1}" dominant-baseline="middle" font-size="11" font-family="ui-monospace,monospace" fill="#475569">{}</text>"##,
-                                bx + bw + 6.0,
-                                by + bar_h / 2.0,
-                                format_compact(v)
-                            ));
+                            if v < 0.0 {
+                                svg.push_str(&format!(
+                                    r##"<text x="{:.1}" y="{:.1}" text-anchor="end" dominant-baseline="middle" font-size="11" font-family="ui-monospace,monospace" fill="#475569">{}</text>"##,
+                                    bx - 6.0,
+                                    by + bar_h / 2.0,
+                                    format_compact(v)
+                                ));
+                            } else {
+                                svg.push_str(&format!(
+                                    r##"<text x="{:.1}" y="{:.1}" dominant-baseline="middle" font-size="11" font-family="ui-monospace,monospace" fill="#475569">{}</text>"##,
+                                    bx + bw + 6.0,
+                                    by + bar_h / 2.0,
+                                    format_compact(v)
+                                ));
+                            }
                         }
                     }
                 }
@@ -529,6 +619,12 @@ fn render_svg(chart: &ChartPayload) -> String {
             }
             let slot_w = plot_w / (cats.len().max(1) as f64);
             let zero_y = top + plot_h - ((0.0 - min_val) / span) * plot_h;
+            if min_val < 0.0 && max_val > 0.0 {
+                svg.push_str(&format!(
+                    r##"<line x1="{pad_l:.1}" y1="{zero_y:.1}" x2="{:.1}" y2="{zero_y:.1}" stroke="#94a3b8" stroke-width="1.5"/>"##,
+                    pad_l + plot_w
+                ));
+            }
             if chart.chart_type == "bar" {
                 let group_w = (slot_w * 0.72).clamp(6.0, 48.0);
                 let bar_w = (group_w / (series.len().max(1) as f64)).max(3.0);
@@ -549,10 +645,10 @@ fn render_svg(chart: &ChartPayload) -> String {
                                 format_compact(v)
                             ));
                             if series.len() == 1 && cats.len() <= 20 {
+                                let label_y = if v < 0.0 { by + bh + 12.0 } else { by - 5.0 };
                                 svg.push_str(&format!(
-                                    r##"<text x="{:.1}" y="{:.1}" text-anchor="middle" font-size="10" font-family="ui-monospace,monospace" fill="#475569">{}</text>"##,
+                                    r##"<text x="{:.1}" y="{label_y:.1}" text-anchor="middle" font-size="10" font-family="ui-monospace,monospace" fill="#475569">{}</text>"##,
                                     bx + bar_w / 2.0,
-                                    by - 5.0,
                                     format_compact(v)
                                 ));
                             }
@@ -751,24 +847,74 @@ fn handle(req: Request) -> Response {
     }
 
     let original_count = records.len();
+
+    // Compute true summary statistics on the FULL records list BEFORE Top-N bucketing/truncation.
+    let mut stat_items = Vec::new();
+    for (si, &ci) in value_indices.iter().enumerate() {
+        let valid: Vec<(usize, f64)> = records
+            .iter()
+            .enumerate()
+            .filter_map(|(i, (_, vals))| vals[si].map(|n| (i, n)))
+            .collect();
+        if valid.is_empty() {
+            continue;
+        }
+        let sum: f64 = valid.iter().map(|(_, v)| *v).sum();
+        let avg = sum / (valid.len() as f64);
+        let (max_i, max_v) = valid.iter().copied().max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal)).unwrap();
+        let (min_i, min_v) = valid.iter().copied().min_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal)).unwrap();
+        stat_items.push(ReportItem {
+            title: result.columns[ci].name.clone(),
+            badge: Some(format!("总计 {}", format_compact(sum))),
+            tone: Some("signal".into()),
+            detail: Some(format!(
+                "均值 {} · 最大 {} ({}) · 最小 {} ({})",
+                format_compact(avg),
+                format_compact(max_v),
+                records[max_i].0,
+                format_compact(min_v),
+                records[min_i].0
+            )),
+            meta: Some(format!("{} 个有效数据点", valid.len())),
+            share: None,
+        });
+    }
+
+    // Decide chart_type BEFORE overflow handling so line charts do not sum tail points into a fake "其他" spike.
+    let full_categories: Vec<String> = records.iter().map(|(l, _)| l.clone()).collect();
+    let full_series: Vec<ChartSeries> = value_indices
+        .iter()
+        .enumerate()
+        .map(|(si, &ci)| ChartSeries {
+            name: result.columns[ci].name.clone(),
+            values: records.iter().map(|(_, vals)| vals[si]).collect(),
+            color: PALETTE[si % PALETTE.len()].into(),
+        })
+        .collect();
+    let chart_type = choose_chart_type(chart_opt, &full_categories, &full_series);
+
     if records.len() > top_n {
-        let rest = records.split_off(top_n);
-        let mut sums = vec![0.0_f64; value_indices.len()];
-        let mut has_any = vec![false; value_indices.len()];
-        for (_, vals) in &rest {
-            for (k, ov) in vals.iter().enumerate() {
-                if let Some(v) = ov {
-                    sums[k] += v;
-                    has_any[k] = true;
+        if chart_type == "line" {
+            records.truncate(top_n);
+        } else {
+            let rest = records.split_off(top_n);
+            let mut sums = vec![0.0_f64; value_indices.len()];
+            let mut has_any = vec![false; value_indices.len()];
+            for (_, vals) in &rest {
+                for (k, ov) in vals.iter().enumerate() {
+                    if let Some(v) = ov {
+                        sums[k] += v;
+                        has_any[k] = true;
+                    }
                 }
             }
+            let other_vals: Vec<Option<f64>> = sums
+                .into_iter()
+                .zip(has_any)
+                .map(|(s, ok)| if ok { Some(s) } else { None })
+                .collect();
+            records.push((format!("其他 ({} 项)", rest.len()), other_vals));
         }
-        let other_vals: Vec<Option<f64>> = sums
-            .into_iter()
-            .zip(has_any)
-            .map(|(s, ok)| if ok { Some(s) } else { None })
-            .collect();
-        records.push((format!("其他 ({} 项)", rest.len()), other_vals));
     }
 
     let categories: Vec<String> = records.iter().map(|(l, _)| l.clone()).collect();
@@ -782,7 +928,6 @@ fn handle(req: Request) -> Response {
         })
         .collect();
 
-    let chart_type = choose_chart_type(chart_opt, &categories, &series);
     let x_name = label_idx.map(|ci| result.columns[ci].name.clone()).unwrap_or_else(|| "行号".into());
     let y_names: Vec<&str> = series.iter().map(|s| s.name.as_str()).collect();
     let title = format!("{} 按 {} 分布", y_names.join(" / "), x_name);
@@ -792,10 +937,22 @@ fn handle(req: Request) -> Response {
         "pie" => "环形占比图",
         _ => "柱状图",
     };
-    let subtitle = format!(
-        "{type_cn} · 共 {original_count} 行{}",
-        if original_count > top_n { format!("（展示前 {top_n} 项并汇总其余）") } else { String::new() }
-    );
+    let mut notes = Vec::new();
+    if let Some(total) = result.total_rows.filter(|&t| t > original_count) {
+        notes.push(format!("基于前 {original_count}/{total} 行样本"));
+    }
+    if original_count > top_n {
+        if chart_type == "line" {
+            notes.push(format!("仅展示前 {top_n} 个数据点"));
+        } else {
+            notes.push(format!("展示前 {top_n} 项并汇总其余"));
+        }
+    }
+    let subtitle = if notes.is_empty() {
+        format!("{type_cn} · 共 {original_count} 行")
+    } else {
+        format!("{type_cn} · 共 {original_count} 行（{}）", notes.join("；"))
+    };
 
     let payload = ChartPayload {
         chart_type: chart_type.clone(),
@@ -812,32 +969,6 @@ fn handle(req: Request) -> Response {
 
     // Build summary report view
     let mut sections = Vec::new();
-    let mut stat_items = Vec::new();
-    for s in &payload.series {
-        let valid: Vec<(usize, f64)> = s.values.iter().enumerate().filter_map(|(i, v)| v.map(|n| (i, n))).collect();
-        if valid.is_empty() {
-            continue;
-        }
-        let sum: f64 = valid.iter().map(|(_, v)| *v).sum();
-        let avg = sum / (valid.len() as f64);
-        let (max_i, max_v) = valid.iter().copied().max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal)).unwrap();
-        let (min_i, min_v) = valid.iter().copied().min_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal)).unwrap();
-        stat_items.push(ReportItem {
-            title: s.name.clone(),
-            badge: Some(format!("总计 {}", format_compact(sum))),
-            tone: Some("signal".into()),
-            detail: Some(format!(
-                "均值 {} · 最大 {} ({}) · 最小 {} ({})",
-                format_compact(avg),
-                format_compact(max_v),
-                categories[max_i],
-                format_compact(min_v),
-                categories[min_i]
-            )),
-            meta: Some(format!("{} 个有效数据点", valid.len())),
-            share: None,
-        });
-    }
     sections.push(ReportSection { title: "指标统计摘要".into(), items: stat_items });
 
     if let Some(first) = payload.series.first() {
@@ -1003,5 +1134,125 @@ mod tests {
         let ExtView::Chart { chart, .. } = &resp.views[0] else { panic!("expected chart view") };
         assert_eq!(chart.chart_type, "pie");
         assert!(resp.exports[0].content.contains("<path d="));
+    }
+
+    #[test]
+    fn parses_scientific_notation_rejects_leading_zeros_and_non_numeric_types() {
+        assert_eq!(parse_num_str("1.5e-5"), Some(1.5e-5));
+        assert_eq!(parse_num_str("3.2E-10"), Some(3.2e-10));
+        assert_eq!(parse_num_str("0"), Some(0.0));
+        assert_eq!(parse_num_str("0.5"), Some(0.5));
+        assert_eq!(parse_num_str("-0.5"), Some(-0.5));
+        assert_eq!(parse_num_str("0e0"), Some(0.0));
+        assert_eq!(parse_num_str("1,234,567.89"), Some(1234567.89));
+
+        assert_eq!(parse_num_str("0012"), None);
+        assert_eq!(parse_num_str("02138"), None);
+        assert_eq!(parse_num_str("2026-01-01"), None);
+        assert_eq!(parse_num_str("2026-01"), None);
+        assert_eq!(parse_num_str("1,2"), None);
+        assert_eq!(parse_num_str(",100"), None);
+        assert_eq!(parse_num_str("100,"), None);
+
+        assert!(!looks_numeric_type("INTERVAL"));
+        assert!(!looks_numeric_type("INTERVAL DAY TO SECOND"));
+        assert!(!looks_numeric_type("POINT"));
+        assert!(looks_numeric_type("INTEGER"));
+        assert!(looks_numeric_type("BIGINT UNSIGNED"));
+        assert!(looks_numeric_type("INT4"));
+        assert!(looks_numeric_type("SERIAL"));
+        assert!(looks_numeric_type("DECIMAL(10,2)"));
+    }
+
+    #[test]
+    fn line_chart_with_30_points_avoids_other_spike_keeps_true_stats_and_shows_total_rows() {
+        let rows: Vec<Value> = (1..=30)
+            .map(|d| json!([{ "type": "text", "value": format!("2026-01-{d:02}") }, { "type": "int", "value": 10 }]))
+            .collect();
+        let req: Request = serde_json::from_value(json!({
+            "options": { "chartType": "auto", "topN": "20", "sortOrder": "none" },
+            "data": {
+                "queryContext": {
+                    "sql": "SELECT dt, val FROM daily",
+                    "result": {
+                        "totalRows": 500,
+                        "columns": [
+                            { "name": "dt", "dataType": "DATE" },
+                            { "name": "val", "dataType": "INTEGER" }
+                        ],
+                        "rows": rows
+                    }
+                }
+            }
+        }))
+        .unwrap();
+        let resp = handle(req);
+        assert!(resp.ok, "{:?}", resp.error);
+        let ExtView::Chart { chart, .. } = &resp.views[0] else { panic!("expected chart view") };
+        assert_eq!(chart.chart_type, "line");
+        assert_eq!(chart.categories.len(), 20);
+        assert!(!chart.categories.iter().any(|c| c.starts_with("其他")), "line chart must not bucket tail into 其他");
+        assert!(chart.subtitle.as_deref().unwrap().contains("30/500"), "subtitle must mention totalRows sample cap: {:?}", chart.subtitle);
+
+        let ExtView::Report { sections, .. } = &resp.views[1] else { panic!("expected report view") };
+        let stat = &sections[0].items[0];
+        assert_eq!(stat.badge.as_deref(), Some("总计 300"));
+        let detail = stat.detail.as_deref().unwrap();
+        assert!(detail.contains("均值 10") && detail.contains("最大 10"), "stats must reflect full 30 points: {detail}");
+        assert_eq!(stat.meta.as_deref(), Some("30 个有效数据点"));
+    }
+
+    #[test]
+    fn svg_handles_all_negative_pie_notice_and_negative_bar_labels_with_zero_baseline() {
+        let pie_req: Request = serde_json::from_value(json!({
+            "options": { "chartType": "pie" },
+            "data": {
+                "queryContext": {
+                    "result": {
+                        "columns": [
+                            { "name": "item", "dataType": "TEXT" },
+                            { "name": "delta", "dataType": "INTEGER" }
+                        ],
+                        "rows": [
+                            [{ "type": "text", "value": "A" }, { "type": "int", "value": -10 }],
+                            [{ "type": "text", "value": "B" }, { "type": "int", "value": -20 }]
+                        ]
+                    }
+                }
+            }
+        }))
+        .unwrap();
+        let pie_resp = handle(pie_req);
+        assert!(pie_resp.ok);
+        assert!(pie_resp.exports[0].content.contains("当前数据不含正数值，无法绘制饼图"));
+
+        // Mixed positive/negative bar & hbar must draw explicit zero baseline (#94a3b8) and proper negative label placement.
+        for chart_type in ["bar", "hbar"] {
+            let req: Request = serde_json::from_value(json!({
+                "options": { "chartType": chart_type },
+                "data": {
+                    "queryContext": {
+                        "result": {
+                            "columns": [
+                                { "name": "cat", "dataType": "TEXT" },
+                                { "name": "pnl", "dataType": "INTEGER" }
+                            ],
+                            "rows": [
+                                [{ "type": "text", "value": "Loss" }, { "type": "int", "value": -40 }],
+                                [{ "type": "text", "value": "Gain" }, { "type": "int", "value": 60 }]
+                            ]
+                        }
+                    }
+                }
+            }))
+            .unwrap();
+            let resp = handle(req);
+            assert!(resp.ok);
+            let svg = &resp.exports[0].content;
+            assert!(svg.contains("stroke=\"#94a3b8\" stroke-width=\"1.5\""), "{chart_type}: missing zero baseline:\n{svg}");
+            if chart_type == "hbar" {
+                assert!(svg.contains("text-anchor=\"end\" dominant-baseline=\"middle\" font-size=\"11\" font-family=\"ui-monospace,monospace\" fill=\"#475569\">-40</text>"), "hbar negative label:\n{svg}");
+            }
+        }
     }
 }
