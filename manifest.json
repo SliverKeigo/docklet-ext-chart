@@ -2,7 +2,7 @@
   "id": "query-chart",
   "name": "查询结果图表可视化 (Chart)",
   "description": "一键将 SQL 查询结果自动转换为柱状图、横向条形图、折线图或环形占比图，支持交互预览与高清 PNG / 矢量 SVG / 离线 HTML 报表导出",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "apiVersion": "0.1.0",
   "executable": "docklet-ext-chart",
   "commands": [
